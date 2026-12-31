@@ -1,0 +1,102 @@
+name: Wyczyść stare buildy (zostaw 5 sprawnych)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: write
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Zostaw 5 ostatnich zielonych buildów, usuń resztę i błędy
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+
+          repo = os.environ["REPO"]
+          current_run_id = int(os.environ["CURRENT_RUN_ID"])
+
+          def gh_api(endpoint, method="GET", paginate=False):
+              cmd = ["gh", "api", "-X", method, endpoint]
+              if paginate:
+                  cmd.insert(2, "--paginate")
+                  cmd.insert(3, "--slurp")
+              res = subprocess.run(cmd, capture_output=True, text=True)
+              if res.returncode != 0:
+                  print(f"Uwaga API ({method} {endpoint}): {res.stderr.strip()}", file=sys.stderr)
+                  return None
+              out = res.stdout.strip()
+              return json.loads(out) if out else {}
+
+          cur_run = gh_api(f"repos/{repo}/actions/runs/{current_run_id}") or {}
+          clean_wf_id = cur_run.get("workflow_id")
+
+          # 1. Pobierz wszystkie uruchomienia ze wszystkich stron
+          pages = gh_api(f"repos/{repo}/actions/runs?per_page=100", paginate=True) or []
+          all_runs = []
+          for page in pages:
+              if isinstance(page, dict):
+                  all_runs.extend(page.get("workflow_runs") or [])
+
+          # Posortuj od najnowszych do najstarszych
+          all_runs.sort(key=lambda r: r.get("created_at", ""), reverse=True)
+
+          # Wybierz 5 ostatnich SPRAWNYCH (zielonych) buildów (bez samego workflow czyszczącego)
+          good_builds = [
+              r for r in all_runs
+              if r.get("workflow_id") != clean_wf_id
+              and r.get("status") == "completed"
+              and r.get("conclusion") == "success"
+          ]
+          keep_ids = {int(r["id"]) for r in good_builds[:5]}
+          keep_ids.add(current_run_id)
+
+          # Nie usuwaj buildów, które właśnie trwają w tej chwili
+          for r in all_runs:
+              if r.get("status") != "completed":
+                  keep_ids.add(int(r["id"]))
+
+          print(f"Znaleziono łącznie uruchomień: {len(all_runs)}")
+          print(f"Zostawiam {len(good_builds[:5])} ostatnich sprawnych buildów (ID: {sorted(keep_ids)})")
+
+          # 2. Usuń wszystkie artefakty, które NIE należą do zachowanych 5 sprawnych buildów
+          art_pages = gh_api(f"repos/{repo}/actions/artifacts?per_page=100", paginate=True) or []
+          all_artifacts = []
+          for page in art_pages:
+              if isinstance(page, dict):
+                  all_artifacts.extend(page.get("artifacts") or [])
+
+          deleted_artifacts = 0
+          for art in all_artifacts:
+              wf_run = art.get("workflow_run") or {}
+              run_id = wf_run.get("id")
+              if run_id is not None and int(run_id) in keep_ids:
+                  continue
+              art_id = art.get("id")
+              print(f"Usuwam artefakt #{art_id} ({art.get('name')}, build #{run_id})...")
+              if gh_api(f"repos/{repo}/actions/artifacts/{art_id}", method="DELETE") is not None:
+                  deleted_artifacts += 1
+
+          # 3. Usuń wszystkie czerwone/błędne buildy, starsze sprawne (powyżej 5) oraz stare uruchomienia czyszczenia
+          deleted_runs = 0
+          for r in all_runs:
+              rid = int(r["id"])
+              if rid in keep_ids:
+                  continue
+              name = r.get("name", "")
+              concl = r.get("conclusion", "")
+              print(f"Usuwam build #{rid} ({name} | wynik: {concl})...")
+              if gh_api(f"repos/{repo}/actions/runs/{rid}", method="DELETE") is not None:
+                  deleted_runs += 1
+
+          print(f"GOTOWE! Usunięto artefaktów: {deleted_artifacts}, usunięto buildów: {deleted_runs}.")
+          PY
